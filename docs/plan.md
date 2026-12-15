@@ -88,9 +88,11 @@ Decided:
    step and a cost, needed before any public release.
 4. **Name:** "Steward Desktop".
 
-Still open:
-5. **`notify` crate** for folder watching (new dependency). Pending your OK; its
-   version, licence and maintenance are checked in M0 before use.
+5. **`notify` crate** for folder watching: approved. Checked on crates.io on
+   2026-12-15: 9.0.0 (stable), CC0-1.0 (compatible with GPL-3.0-or-later),
+   needs Rust 1.91, last release 2026-11-21, about 73 million downloads in
+   the last 90 days. M0 still proves its Windows behaviour (see
+   [m0-design.md](m0-design.md)).
 
 ## 7. Not done
 
