@@ -1,0 +1,10 @@
+[package]
+name = "s3-no-replace-move"
+description = "Throwaway proof (M0 S3): a move on NTFS that never overwrites."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: not part of the product workspace. No dependencies on purpose.
+[workspace]
