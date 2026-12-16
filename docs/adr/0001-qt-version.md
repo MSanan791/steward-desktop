@@ -56,3 +56,9 @@ Read on 2026-12-16.
 - Qt is installed with `aqtinstall` (owner's choice, 2026-12-16): a third-party
   downloader that needs no Qt account, pins the exact version, and is what
   cxx-qt's CI uses. The official installer would require a Qt account.
+- aqtinstall 3.3.0 cannot install 6.12.1 as is: it requests
+  `qt6_6121/qt6_6121/Updates.xml`, while Qt publishes this build under
+  `qt6_6121/qt6_6121_msvc2022_64/`. Verified on 2026-12-16 that it installs
+  (checksums on) when `aqt.archives.QtArchives._arch_ext` is overridden to
+  return `"_msvc2022_64"` for the run. CI (S10) will need the same override
+  until an aqtinstall release handles this layout.
