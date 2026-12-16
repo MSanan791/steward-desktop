@@ -53,6 +53,6 @@ Read on 2026-12-16.
 - Moving the minimum OS down to Windows 10 later would pin us to Qt 6.12 or older.
 - M8 must meet the LGPLv3 distribution terms (replaceable Qt DLLs, licence
   texts) and ship third-party notices, including FFmpeg if Multimedia is used.
-- Installing Qt needs either a Qt account (official installer) or a third-party
-  downloader such as `aqtinstall`, which cxx-qt's CI uses. That choice is made
-  with the owner before S1.
+- Qt is installed with `aqtinstall` (owner's choice, 2026-12-16): a third-party
+  downloader that needs no Qt account, pins the exact version, and is what
+  cxx-qt's CI uses. The official installer would require a Qt account.
