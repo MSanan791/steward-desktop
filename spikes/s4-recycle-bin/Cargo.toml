@@ -1,0 +1,13 @@
+[package]
+name = "s4-recycle-bin"
+description = "Throwaway proof (M0 S4): delete to the Recycle Bin and restore the exact item."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: not part of the product workspace.
+[workspace]
+
+[dependencies]
+s3-no-replace-move = { path = "../s3-no-replace-move" }
