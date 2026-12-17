@@ -1,0 +1,13 @@
+[package]
+name = "s7-folder-streams"
+description = "Throwaway proof (M0 S7): a folder's style in a named stream on the folder."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: not part of the product workspace.
+[workspace]
+
+[dev-dependencies]
+s4-recycle-bin = { path = "../s4-recycle-bin" }
