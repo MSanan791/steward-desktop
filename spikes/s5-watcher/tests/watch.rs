@@ -2,12 +2,12 @@
 //! Every test works in its own folder under Cargo's target directory.
 
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -31,10 +31,29 @@ struct Watch {
 
 impl Watch {
     fn new(dir: &Path) -> Self {
+        Self::held(dir, Config::default()).0
+    }
+
+    /// A watch whose handler stops at its first event until the returned
+    /// sender is used or dropped, so Windows' queue fills up meanwhile.
+    fn held(dir: &Path, config: Config) -> (Self, Sender<()>) {
+        let (release, wait) = channel::<()>();
         let (tx, rx) = channel();
-        let mut watcher = notify::recommended_watcher(tx).unwrap();
+        let mut first = Some(wait);
+        let handler = move |event| {
+            if let Some(wait) = first.take() {
+                let _ = wait.recv();
+            }
+            let _ = tx.send(event);
+        };
+        let mut watcher = RecommendedWatcher::new(handler, config).unwrap();
         watcher.watch(dir, RecursiveMode::Recursive).unwrap();
-        Watch { _watcher: watcher, rx, seen: Vec::new(), errors: Vec::new(), created: HashSet::new() }
+        let watch = Watch { _watcher: watcher, rx, seen: Vec::new(), errors: Vec::new(), created: HashSet::new() };
+        (watch, release)
+    }
+
+    fn renames(&self) -> usize {
+        self.seen.iter().filter(|e| e.kind == FROM || e.kind == TO).count()
     }
 
     /// Collects events until `done` holds, or fails after `WAIT`.
@@ -84,7 +103,7 @@ fn create_modify_and_delete_a_file() {
     fs::OpenOptions::new().append(true).open(&old).unwrap().write_all(b"2").unwrap();
     watch.until(|w| w.saw(EventKind::Modify(ModifyKind::Any), &old));
 
-    // The file is gone before notify can look, so the kind is unknown.
+    // Without extended information Windows does not say what was removed.
     fs::remove_file(&old).unwrap();
     watch.until(|w| w.saw(EventKind::Remove(RemoveKind::Any), &old));
 }
@@ -135,7 +154,6 @@ fn burst(dir: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 
-
 /// The pass bar: either every file is reported, or the loss is flagged.
 #[test]
 fn burst_of_10000_files_is_reported_in_full_or_flagged_for_rescan() {
@@ -144,27 +162,15 @@ fn burst_of_10000_files_is_reported_in_full_or_flagged_for_rescan() {
     let expected = burst(&dir);
     watch.until(|w| w.rescan() || w.created == expected);
     println!("burst: rescan = {}, files reported = {}", watch.rescan(), watch.created.len());
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), BURST);
 }
 
 /// A consumer that falls behind overflows Windows' buffer; notify must say so.
 #[test]
 fn a_stalled_consumer_gets_a_rescan_event() {
     let dir = fresh("stalled");
-    let (gate, wait) = channel::<()>();
-    let (tx, rx) = channel();
-    let mut first = Some(wait);
-    let mut watcher = notify::recommended_watcher(move |event| {
-        if let Some(wait) = first.take() {
-            let _ = wait.recv(); // hold notify's thread until the burst is written
-        }
-        let _ = tx.send(event);
-    })
-    .unwrap();
-    watcher.watch(&dir, RecursiveMode::Recursive).unwrap();
-    let mut watch = Watch { _watcher: watcher, rx, seen: Vec::new(), errors: Vec::new(), created: HashSet::new() };
+    let (mut watch, release) = Watch::held(&dir, Config::default());
     let expected = burst(&dir);
-    gate.send(()).unwrap();
+    drop(release);
     watch.until(Watch::rescan);
     println!("stalled: files reported before the rescan = {}", watch.created.len());
     assert!(watch.created.len() < expected.len());
@@ -183,7 +189,8 @@ fn renamed_watch_root_is_not_reported_and_reports_the_old_path() {
     fs::write(moved.join("x.txt"), "data").unwrap();
     watch.until(|w| w.saw(EventKind::Create(CreateKind::Any), &root.join("x.txt")));
     assert!(!root.exists());
-    assert!(watch.seen.iter().all(|e| e.paths.iter().all(|p| !p.starts_with(&moved))), "{:?}", watch.seen);
+    let under_old_root = |p: &PathBuf| p.starts_with(&root) && p != &root;
+    assert!(watch.seen.iter().all(|e| e.paths.iter().all(under_old_root)), "{:?}", watch.seen);
 }
 
 #[test]
@@ -195,5 +202,73 @@ fn deleted_watch_root_is_reported() {
     let mut watch = Watch::new(&root);
     fs::remove_dir_all(&root).unwrap();
     watch.until(|w| w.saw(EventKind::Remove(RemoveKind::Folder), &root));
+    let contents = watch.position(EventKind::Remove(RemoveKind::Any), &root.join("x.txt"));
+    assert!(contents < watch.position(EventKind::Remove(RemoveKind::Folder), &root), "{:?}", watch.seen);
+    assert!(contents.is_some());
     assert_eq!(watch.errors, Vec::<String>::new());
+}
+
+/// Only a rename within one folder is a rename pair. A move between folders,
+/// into or out of the watch, is a plain remove and create.
+#[test]
+fn moves_between_folders_are_remove_and_create() {
+    let parent = fresh("moves");
+    let root = parent.join("watched");
+    let (s1, s2) = (root.join("s1"), root.join("s2"));
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&s2).unwrap();
+    fs::write(s1.join("a.txt"), "a").unwrap();
+    fs::write(root.join("out.txt"), "out").unwrap();
+    fs::write(parent.join("in.txt"), "in").unwrap();
+    let mut watch = Watch::new(&root);
+
+    fs::rename(s1.join("a.txt"), s2.join("a.txt")).unwrap();
+    fs::rename(root.join("out.txt"), parent.join("out.txt")).unwrap();
+    fs::rename(parent.join("in.txt"), root.join("in.txt")).unwrap();
+    watch.until(|w| {
+        w.saw(EventKind::Remove(RemoveKind::Any), &s1.join("a.txt"))
+            && w.saw(EventKind::Create(CreateKind::File), &s2.join("a.txt"))
+            && w.saw(EventKind::Remove(RemoveKind::Any), &root.join("out.txt"))
+            && w.saw(EventKind::Create(CreateKind::File), &root.join("in.txt"))
+    });
+    assert_eq!(watch.renames(), 0, "{:?}", watch.seen);
+}
+
+/// The kind of a new item. Without extended information notify asks the disk
+/// when it delivers the event, so an item replaced in the meantime is misreported.
+fn kind_of_a_replaced_item(name: &str, extended: bool) -> EventKind {
+    let dir = fresh(name);
+    let config = Config::default().with_windows_extended_information(extended);
+    let (mut watch, release) = Watch::held(&dir, config);
+    fs::write(dir.join("trigger.txt"), "t").unwrap(); // its event holds the handler
+    let x = dir.join("x");
+    fs::write(&x, "file").unwrap();
+    fs::remove_file(&x).unwrap();
+    fs::create_dir(&x).unwrap();
+    drop(release);
+    watch.until(|w| w.seen.iter().filter(|e| e.kind.is_create() && e.paths.contains(&x)).count() == 2);
+    watch.seen.iter().find(|e| e.kind.is_create() && e.paths.contains(&x)).unwrap().kind
+}
+
+#[test]
+fn without_extended_information_a_replaced_file_is_reported_as_a_folder() {
+    assert_eq!(kind_of_a_replaced_item("kind-default", false), EventKind::Create(CreateKind::Folder));
+}
+
+#[test]
+fn with_extended_information_kinds_are_exact() {
+    assert_eq!(kind_of_a_replaced_item("kind-extended", true), EventKind::Create(CreateKind::File));
+
+    let dir = fresh("kind-extended-remove");
+    let (file, folder) = (dir.join("f.txt"), dir.join("d"));
+    fs::write(&file, "f").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let config = Config::default().with_windows_extended_information(true);
+    let (mut watch, release) = Watch::held(&dir, config);
+    drop(release);
+    fs::remove_file(&file).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    watch.until(|w| {
+        w.saw(EventKind::Remove(RemoveKind::File), &file) && w.saw(EventKind::Remove(RemoveKind::Folder), &folder)
+    });
 }

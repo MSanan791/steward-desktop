@@ -12,77 +12,109 @@ say that something was lost?
 
 ## Result
 
-**Yes, S5 passes. `notify` is kept, with a rescan on its overflow event.** The
-fallback (our own `ReadDirectoryChangesW` wrapper) is not needed. Three facts
-shape M1:
+**Yes, S5 passes. `notify` is kept, with Windows extended information turned
+on and a rescan whenever the view may have missed something.** The fallback
+(our own `ReadDirectoryChangesW` wrapper) is not needed. Four facts shape M1:
 
-1. A rename arrives as two events, old name then new name, next to each
-   other. `notify` does not pair them; the app pairs adjacent events.
-2. A lost batch arrives as one event with no path and the `Rescan` flag. The
-   app must then re-read the whole watched folder.
-3. Renaming or moving the **watched folder itself** is not reported at all,
-   and later changes inside it are reported under its old path. The app must
-   also watch the parent folder (non-recursively) to notice this.
+1. A rename **within one folder** arrives as two adjacent events, old name
+   then new name; `notify` does not pair them. A move **between folders**,
+   into the watch or out of it, arrives as a plain remove and create, never
+   as a rename pair.
+2. Changes can be lost in three ways, and only the first says so in an event:
+   an overflow (a pathless event with the `Rescan` flag); a watch that ends on
+   a read error (one `Err`, then silence); and changes made before the watch
+   starts (nothing at all).
+3. Renaming or moving the **watched folder itself** is not reported, and later
+   changes inside it are reported under its old path.
+4. By default the kind of an item (file or folder) is guessed late: `notify`
+   looks at the disk when it delivers the event, so an item replaced in the
+   meantime is misreported, and removals have no kind. With
+   `Config::with_windows_extended_information(true)` Windows supplies the kind
+   with each change, and it was right every time.
 
 ## Evidence
 
 Windows 11 (10.0.26300), local NTFS, Rust 1.99.0, `notify` 9.0.0 with default
-features off. 8 tests, all passing: `cargo test` in the spike directory. Every
-test works in its own folder under Cargo's target directory and waits for an
-expected event, with a 10-second limit, rather than sleeping.
+features off. 11 tests, all passing: `cargo test` in the spike directory, both
+in parallel and one at a time. Every test works in its own folder under Cargo's
+target directory and waits for an expected event, with a 10-second limit,
+rather than sleeping.
 
 | Case | Observed |
 |---|---|
 | New file | `Create(File)` with its path |
 | Append to a file | `Modify(Any)` |
-| Delete a file | `Remove(Any)`: the file is gone before `notify` can see whether it was a file or a folder |
-| Rename a file | `Modify(Name(From))` with the old path, then `Modify(Name(To))` with the new path, as consecutive events |
+| Delete a file | `Remove(Any)`: extended information is off by default, so Windows does not say what was removed |
+| Rename a file in its folder | `Modify(Name(From))` with the old path, then `Modify(Name(To))` with the new path, as consecutive events |
 | Rename a folder inside the watch | The same pair. `notify`'s documentation says Windows "may emit no event for a directory rename"; for a folder inside the watched tree, it did |
-| New subfolder, then a file inside it | `Create(Folder)`, then `Create(File)` for the file: new subfolders are covered by the recursive watch |
-| 10,000 files written as fast as possible | All 10,000 reported, no rescan, in each of 4 runs (about 14 s per run, most of it writing the files) |
-| 10,000 files while the event handler is blocked | One file reported, then an event with no path and `Flag::Rescan`. The overflow is detected |
+| Move a file to another folder inside the watch | `Remove(Any)` at the old path and `Create(File)` at the new one; no rename events |
+| Move a file out of the watch, or into it | `Remove(Any)`, or `Create(File)`; no rename events |
+| New subfolder, then a file inside it | `Create(Folder)`, then `Create(File)`: new subfolders are covered by the recursive watch |
+| A file `x` created, deleted and replaced by a folder `x` before the event is delivered | Default: the file's creation is reported as `Create(Folder)`, which is wrong. Extended information: `Create(File)`. 15 of 15 runs each |
+| Delete a file and a folder, extended information on | `Remove(File)` and `Remove(Folder)` |
+| 10,000 files written as fast as possible | All 10,000 reported, no rescan, in every run (13 so far, 4 of them by the reviewer; about 14 s each, most of it writing the files) |
+| 10,000 files while the event handler is held | One file reported, then an event with no path and `Flag::Rescan`. The overflow is detected |
 | Watched folder deleted | `Remove(Any)` for its contents, then `Remove(Folder)` for the folder itself; no error |
-| Watched folder renamed, then a file created inside it | No event for the rename. The file is reported as `Create(Any)` under the **old** folder path, and no event names the new path |
-
-The suite also passes when the tests run in parallel.
+| Watched folder renamed, then a file created inside it | No event names the folder or its new path. The file is reported as `Create(Any)` under the **old** folder path |
 
 ### What the sources say
 
 - [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)
-  (Microsoft): Windows keeps one buffer per directory handle; changes between
-  calls are queued there. "If the buffer overflows ... the entire contents of
-  the buffer are discarded and the lpBytesReturned parameter will be zero."
-  It may instead fail with `ERROR_NOTIFY_ENUM_DIR`, in which case "you should
-  compute the changes by enumerating the directory or subtree".
-- `notify` 9.0.0 source (`src/windows.rs`): a 64 KiB buffer; both overflow
-  signals above become one `EventKind::Other` event with `Flag::Rescan` and no
-  path; rename old and new names map to `RenameMode::From` and `To`, with no
-  tracker to pair them.
-- `notify` 9.0.0 documentation (`src/lib.rs`, "Changes to watched paths"): on
-  Windows a renamed watched directory keeps the old object and old paths; a
-  deleted one ends the watch. The test above confirms the rename case.
+  (Microsoft): "When you first call ReadDirectoryChangesW, the system
+  allocates a buffer to store change information"; changes between calls are
+  queued there, so nothing before the first call is recorded. "If the buffer
+  overflows ... the entire contents of the buffer are discarded and the
+  lpBytesReturned parameter will be zero." It may instead fail with
+  `ERROR_NOTIFY_ENUM_DIR`, in which case "you should compute the changes by
+  enumerating the directory or subtree".
+- `notify` 9.0.0 source (`src/windows.rs`):
+  - a 64 KiB buffer; both overflow signals become one `EventKind::Other`
+    event with `Flag::Rescan` and no path;
+  - old and new names map to `RenameMode::From` and `To`, with no tracker;
+  - any other read error, or a failure to re-arm the read, sends one `Err`
+    and ends the watch, with no rescan (`handle_event`). Not reproduced here:
+    it needs a drive or share that disconnects;
+  - without extended information, a new item's kind comes from
+    `std::fs::metadata` at delivery time (`notification_kind`).
+- `notify` 9.0.0 `src/config.rs`: extended information is off by default.
+  It needs Windows 10 1709 or later; our minimum is Windows 11 22H2.
+- `notify` 9.0.0 documentation (`src/lib.rs`, "Changes to watched paths"):
+  a renamed watched directory keeps the old object and old paths, and the
+  advice is to watch the parent too, "assum[ing] the parent stays in place".
 
 ## Requirements for M1
 
-1. On an event with `need_rescan()`, re-read the whole watched folder and
-   replace the view's contents; never patch the view from later events alone.
-2. Pair a rename from adjacent `From` and `To` events. If a `From` is not
-   followed by a `To` (the item left the watched tree), treat it as a removal.
-   That case was not tested here; M1 tests it.
-3. Do not trust the kind on `Remove` events (`Any`); the view already knows
-   what the item was.
-4. Watch the open folder's parent non-recursively as well. When the parent
+1. Create the watcher with `with_windows_extended_information(true)`, and
+   take the kind of an item from its event.
+2. Start the watch **before** listing the folder, so no change falls between
+   the two.
+3. Treat the view as possibly stale, and re-read the whole folder, when any
+   of these arrives: an event with `need_rescan()`; any `Err` from the
+   watcher; a failed `watch()`. After an `Err`, set the watch up again; if
+   that fails, show the folder as no longer live.
+4. Pair adjacent `From` and `To` events into a rename. An unpaired `From` is
+   a removal; an unpaired `To` is a creation. Moves between folders need no
+   pairing: they are already a remove and a create.
+5. Watch the open folder's parent non-recursively as well. When the parent
    reports the open folder renamed or removed, drop the old watch and follow
-   or close the view. Until then, events from the old watch carry stale paths.
-   A non-recursive parent watch was not tested here; M1 tests it.
-5. Keep the event handler short: hand events to a channel and return, so
+   or close the view. Until then, events from the old watch carry stale
+   paths. A drive root has no parent but cannot be renamed; losing the drive
+   ends the watch with an `Err` (requirement 3). A rename of a folder above
+   the parent is not detected; M1 accepts that and lists it as a known limit.
+   The parent watch and the unpaired cases were not tested here; M1 tests
+   them.
+6. Keep the event handler short: hand events to a channel and return, so
    Windows' buffer is drained. A slow handler is what produced the overflow.
 
 ## Not covered
 
+- A watch ending on an error (read from `notify`'s source, not reproduced).
 - Network shares (where Windows limits the buffer to 64 KiB, the size `notify`
   uses), OneDrive placeholders, FAT32 and exFAT, USB drives.
 - Changes made by other users or by elevated processes.
-- How large a burst overflows without a blocked handler; 10,000 did not.
+- How large a burst overflows without a held handler; 10,000 did not.
+- Whether another change can fall between a `From` and its `To` under heavy
+  concurrent writes; requirement 4's unpaired rule is safe either way.
+- Whether watches on the open folder and its parent stop the user renaming
+  or recycling the folders above them.
 - Event latency under load, and CPU cost of watching a large tree.
-- A rename of the watched folder's parent, or of a folder above it.
