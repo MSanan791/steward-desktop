@@ -13,7 +13,7 @@ never replacing anything?
 ## Result
 
 **Yes, S4 passes, with two guards and one flag.** Used naively, `IFileOperation`
-deletes permanently or deletes a different file in four cases, while reporting
+deletes permanently or deletes a different file in five cases, while reporting
 success. Each case was reproduced and each is closed below. The fallback (our
 own metadata journal) is not needed.
 
@@ -40,10 +40,10 @@ there Windows deletes without asking, so guard 2 is still needed.
 ## Evidence
 
 Windows 11 (10.0.26300), inside Windows Sandbox (networking off), local NTFS,
-Rust 1.99.0. 21 tests, all passing. To reproduce, with Windows Sandbox turned
+Rust 1.99.0. 23 tests, all passing. To reproduce, with Windows Sandbox turned
 on, run `spikes/s4-recycle-bin/run-in-sandbox.ps1`. Beside the tests it runs
-`answer-dialogs.ps1`, which records every dialog Windows shows and answers
-"No". The tests refuse to run outside Sandbox.
+`answer-dialogs.ps1`, which records every dialog Windows shows and answers it
+as the running test asks ("No" by default). The tests refuse to run outside Sandbox.
 
 ### What works
 
@@ -68,7 +68,7 @@ cause; for the others it keeps the flag, to show the flag does not help.
 
 | Case | Unguarded | As designed |
 |---|---|---|
-| `a.` selected, `a` next to it | **Deletes `a`**, the wrong file | Refused by guard 1; both untouched |
+| `a.` selected, `a` next to it | **Deletes `a`**, the wrong file, and reports success | Refused by guard 1; both untouched |
 | Path over 260 characters | **Deleted permanently**, reported as success | Refused by guard 2; file untouched |
 | "Don't move files to the Recycle Bin" on | **Deleted permanently** | Refused by guard 2; file untouched |
 | File bigger than the bin's size limit | **Deleted permanently**, no prompt | Windows asks "This file is too big to recycle"; "No" keeps it, times intact |
@@ -77,6 +77,13 @@ cause; for the others it keeps the flag, to show the flag does not help.
 
 "No" ends the operation with `0x80270000` (cancelled by the user). In the
 probe the file prompt took several seconds to appear; the cause is not known.
+
+What "Yes" does, tested:
+
+| Item too big for the bin | Answer "Yes" |
+|---|---|
+| File | Deleted permanently. `PostDeleteItem` reports no Recycle Bin item |
+| Folder | **Refused by guard 2** after the user said Yes: the folder then reaches `PreDeleteItem` without the recycle flag. Nothing is lost |
 
 ### What Microsoft documents, and what rests on tests alone
 
@@ -101,10 +108,12 @@ probe the file prompt took several seconds to appear; the cause is not known.
 2. **Guard 2, no silent permanent delete.** In `PreDeleteItem`, refuse unless
    the flags include `TSF_DELETE_RECYCLE_IF_POSSIBLE`.
 3. **Ask before a permanent delete.** Set `FOF_WANTNUKEWARNING`, and give the
-   operation the app's main window with `SetOwnerWindow`. If the user answers
-   "Yes", `PostDeleteItem` reports no Recycle Bin item: record the item as
-   permanently deleted at the user's request, with no Undo. If "No", nothing
-   changed.
+   operation the app's main window with `SetOwnerWindow` (untested). "No":
+   nothing changed. "Yes" on a file: `PostDeleteItem` reports no Recycle Bin
+   item; record it as permanently deleted at the user's request, with no Undo.
+   "Yes" on a folder: guard 2 refuses it, so the user would be asked again by
+   requirement 5. M2 decides how to avoid asking twice without weakening
+   guard 2, and tests it.
 4. **An exception to ADR 0004.** The shell rejects `\\?\` paths, so the path
    handed to `IFileOperation` is the one ordinary path in `ops`; guard 1 makes
    that safe. Every other file call, including restore, uses verbatim paths.
@@ -114,8 +123,9 @@ probe the file prompt took several seconds to appear; the cause is not known.
    item. If the move back succeeds and removing `$I` fails, that is a
    successful restore with a leftover to report, not a failure.
 7. The progress sink is a heap-allocated COM object with a real reference
-   count. The spike's sink lives on the stack with fake `AddRef`/`Release`,
-   which is safe only because the operation is released first.
+   count. The spike's sink lives on the stack with fake `AddRef`/`Release`;
+   that did not crash in these tests, which proves nothing about the shell
+   keeping its own reference.
 8. Each row of the second table becomes a regression test on `ops`, run in
    Sandbox with the dialog answerer.
 
@@ -128,7 +138,7 @@ it relies on hard links (so trashing fails on FAT32 and exFAT drives), leaves a
 `.steward-keep-*` file in the user's folder if the app crashes mid-delete, and
 needs about 30 more lines. It was replaced by the documented flag. The cost of
 that choice is one Windows dialog, rather than our own, for items too big for
-the Recycle Bin, which is rare at the default bin size.
+the Recycle Bin.
 
 ## Not covered
 
@@ -138,8 +148,10 @@ the Recycle Bin, which is rare at the default bin size.
   Documents.
 - Files that already have several hard links; files open in another program,
   or a folder containing one.
-- What answering "Yes" does, and the prompt with an owner window (the tests
-  only answer "No").
+- The prompt with an owner window.
+- Several items in one operation: every test trashes one item at a time, and
+  a guard's refusal cancels "all subsequent operations pending". M2 either
+  runs one operation per item or tests a batch.
 - An item restored by Explorer while our journal still holds it; Undo across
   a restart or sign-out; other users' bins.
 - Whether Windows can return a differently capitalised path from the one we

@@ -1,6 +1,6 @@
 # Builds the S4 tests and runs them inside a fresh Windows Sandbox, which is
 # stopped again afterwards. Needs the Windows Sandbox feature turned on.
-# answer-dialogs.ps1 runs beside the tests and answers Windows' prompts with No.
+# answer-dialogs.ps1 runs beside the tests and answers Windows' prompts as each test asks.
 $ErrorActionPreference = 'Stop'
 $wsb = "$env:LOCALAPPDATA\Microsoft\WindowsApps\wsb.exe"
 if (-not (Test-Path $wsb)) { throw 'wsb.exe not found. Turn on Windows Sandbox first.' }
@@ -47,7 +47,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
     Get-Content "$out\log.txt"
-    if (Test-Path "$out\dialogs.txt") { 'Dialogs Windows showed (each answered No):'; Get-Content "$out\dialogs.txt" }
+    if (Test-Path "$out\dialogs.txt") { 'Dialogs Windows showed:'; Get-Content "$out\dialogs.txt" }
     $result = (Get-Content "$out\done.txt").Trim()
 }
 finally {

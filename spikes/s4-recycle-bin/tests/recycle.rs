@@ -203,7 +203,8 @@ fn trailing_dot_is_refused_and_nothing_is_touched() {
 #[test]
 fn control_without_the_guards_the_neighbour_is_deleted() {
     let (plain, verbatim) = dot_pair("dot-control");
-    let _ = trash_unguarded(&plain.join("a."), true);
+    let item = trash_unguarded(&plain.join("a."), true).expect("reported as success");
+    assert_eq!(read(&item.recycled), "neighbour");
     assert_eq!(names(&verbatim), ["a."]);
 }
 
@@ -287,10 +288,31 @@ fn control_without_the_guards_a_disabled_bin_deletes_permanently() {
 
 const FIVE_MB: usize = 5 << 20;
 
-/// Every dialog Windows showed so far. `run-in-sandbox.ps1` starts a helper
-/// that records each one here and answers it with "No".
-fn dialogs() -> String {
-    fs::read_to_string(r"C:\s4-out\dialogs.txt").unwrap_or_default()
+/// Windows' prompts during one test. `run-in-sandbox.ps1` starts a helper that
+/// logs each prompt to `dialogs.txt` and answers it with the key in `answer.txt`.
+struct Prompts {
+    seen_before: usize,
+}
+
+impl Prompts {
+    const LOG: &str = r"C:\s4-out\dialogs.txt";
+    const ANSWER: &str = r"C:\s4-out\answer.txt";
+
+    fn answer(key: &str) -> Self {
+        fs::write(Self::ANSWER, key).unwrap();
+        Prompts { seen_before: fs::read_to_string(Self::LOG).unwrap_or_default().len() }
+    }
+
+    /// Only the prompts shown since this test started.
+    fn shown(&self) -> String {
+        fs::read_to_string(Self::LOG).unwrap_or_default()[self.seen_before..].to_string()
+    }
+}
+
+impl Drop for Prompts {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(Self::ANSWER);
+    }
 }
 
 #[test]
@@ -300,14 +322,28 @@ fn file_over_the_bin_size_limit_makes_windows_ask_and_no_keeps_it() {
     fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
     let before = fs::metadata(&file).unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("n");
     let error = message(trash(&file));
     assert!(error.contains("0x80270000"), "{error}"); // cancelled by the user
-    assert!(dialogs().contains("This file is too big to recycle"));
+    assert!(prompts.shown().contains("This file is too big to recycle"));
     assert_eq!(fs::read(&file).unwrap(), vec![7u8; FIVE_MB]);
     let after = fs::metadata(&file).unwrap();
     assert_eq!(after.created().unwrap(), before.created().unwrap());
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     assert_eq!(names(&dir), ["video.bin"]);
+}
+
+#[test]
+fn file_over_the_bin_size_limit_and_yes_deletes_it_permanently() {
+    let dir = fresh("too-big-yes");
+    let file = dir.join("video.bin");
+    fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
+    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("y");
+    let error = message(trash(&file));
+    assert!(prompts.shown().contains("This file is too big to recycle"));
+    assert!(error.contains("returned no Recycle Bin item"), "{error}");
+    assert!(!file.exists());
 }
 
 /// The root cause: FOF_NO_UI answers Yes to the "too big" prompt.
@@ -316,9 +352,11 @@ fn control_without_the_warning_a_file_over_the_limit_is_deleted_permanently() {
     let file = fresh("too-big-control").join("video.bin");
     fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("n");
     let error = message(trash_unguarded(&file, false));
     assert!(error.contains("returned no Recycle Bin item"), "{error}");
     assert!(!file.exists());
+    assert_eq!(prompts.shown(), "");
 }
 
 /// Windows asks before guard 2 is consulted. The small folder shows it is the size.
@@ -331,12 +369,26 @@ fn folder_over_the_bin_size_limit_makes_windows_ask_and_a_small_one_does_not() {
     fs::create_dir(&small).unwrap();
     fs::write(small.join("note.txt"), "data").unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("n");
     let error = message(trash(&big));
     assert!(error.contains("0x80270000"), "{error}"); // cancelled by the user
-    assert!(dialogs().contains("This folder is too big to recycle"));
+    assert!(prompts.shown().contains("This folder is too big to recycle"));
     assert_eq!(fs::read(big.join("video.bin")).unwrap().len(), FIVE_MB);
     let item = trash(&small).unwrap();
     assert_eq!(read(&item.recycled.join("note.txt")), "data");
+}
+
+#[test]
+fn folder_over_the_bin_size_limit_and_yes_is_then_refused_by_guard_2() {
+    let dir = fresh("too-big-folder-yes").join("videos");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("video.bin"), vec![7u8; FIVE_MB]).unwrap();
+    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("y");
+    let error = message(trash(&dir));
+    assert!(prompts.shown().contains("This folder is too big to recycle"));
+    assert!(error.contains("would delete this permanently"), "{error}");
+    assert_eq!(fs::read(dir.join("video.bin")).unwrap().len(), FIVE_MB);
 }
 
 #[test]
@@ -345,7 +397,9 @@ fn control_without_the_guards_or_warning_a_folder_over_the_limit_is_deleted_perm
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("video.bin"), vec![7u8; FIVE_MB]).unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let prompts = Prompts::answer("n");
     let error = message(trash_unguarded(&dir, false));
     assert!(error.contains("returned no Recycle Bin item"), "{error}");
     assert!(!dir.exists());
+    assert_eq!(prompts.shown(), "");
 }
