@@ -55,7 +55,8 @@ Estimated download and disk use will be stated before each install.
 5. A short summary table in this file, and an ADR per proof.
 
 Each proof is its own branch and PR into this repo; the spikes are deleted or
-archived once their ADR is written (nothing is left behind, §7).
+archived once their ADR is written (nothing is left behind, §7). S4, S6 and S8
+reuse S3's crate, so the spikes are archived together.
 
 ## 5. Out of scope
 

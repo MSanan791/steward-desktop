@@ -12,10 +12,10 @@ never replacing anything?
 
 ## Result
 
-**Yes, S4 passes, but `IFileOperation` alone is not safe.** In four cases it
-deletes permanently while the app asked to recycle, or deletes a different
-file. Each was reproduced, and each is closed by one of the three guards below.
-The fallback (our own metadata journal) is not needed.
+**Yes, S4 passes, with two guards and one flag.** Used naively, `IFileOperation`
+deletes permanently or deletes a different file in four cases, while reporting
+success. Each case was reproduced and each is closed below. The fallback (our
+own metadata journal) is not needed.
 
 How it works:
 
@@ -27,12 +27,23 @@ How it works:
    path, then move `$R…` back with `MoveFileExW` without replace (ADR 0003),
    then delete `$I…`.
 
+## Root cause of the permanent deletions
+
+`FOF_NO_UI` includes `FOF_NOCONFIRMATION`, which Microsoft defines as "Respond
+with Yes to All for any dialog box that is displayed". When an item is too big
+for the Recycle Bin, Windows asks whether to delete it permanently, and that
+flag answers Yes. `FOF_WANTNUKEWARNING` "partially overrides" it. With that
+flag, Windows asks, and "No" leaves the item untouched. It does not cover a
+path over 260 characters or the "Don't move files to the Recycle Bin" setting:
+there Windows deletes without asking, so guard 2 is still needed.
+
 ## Evidence
 
 Windows 11 (10.0.26300), inside Windows Sandbox (networking off), local NTFS,
-Rust 1.99.0. 19 tests, all passing. To reproduce, with Windows Sandbox turned
-on: `spikes/s4-recycle-bin/run-in-sandbox.ps1`. The tests refuse to run
-outside Sandbox.
+Rust 1.99.0. 21 tests, all passing. To reproduce, with Windows Sandbox turned
+on, run `spikes/s4-recycle-bin/run-in-sandbox.ps1`. Beside the tests it runs
+`answer-dialogs.ps1`, which records every dialog Windows shows and answers
+"No". The tests refuse to run outside Sandbox.
 
 ### What works
 
@@ -42,7 +53,7 @@ outside Sandbox.
 | Three deletions of `report.txt`, restored in the order 2, 1, 3 | Each restore brought back the right content |
 | Folder with a subfolder | Round-trips with its contents |
 | Name with accents, Arabic script and Chinese | Round-trips |
-| Hidden read-only file | Round-trips, still read-only |
+| Hidden read-only file | Round-trips with the same attributes |
 | Junction | The link goes to the bin; its target is untouched; restore brings back the link |
 | Restore when a new file has taken the name | Refused (183). Both files untouched, the bin entry kept |
 | Restore when the original folder is gone | Fails; the bin entry is kept |
@@ -51,51 +62,85 @@ outside Sandbox.
 
 ### Where `IFileOperation` deletes the wrong thing or deletes permanently
 
-Each row's "Unguarded" column is a control test calling the same code with
-the guards off.
+"Unguarded" is a control test: the same code with both guards off. For the
+size-limit rows it also leaves out `FOF_WANTNUKEWARNING`, to show the root
+cause; for the others it keeps the flag, to show the flag does not help.
 
-| Case | Unguarded | Guarded |
+| Case | Unguarded | As designed |
 |---|---|---|
-| Path has the `\\?\` prefix | Rejected by the shell (`E_INVALIDARG`) | Same |
 | `a.` selected, `a` next to it | **Deletes `a`**, the wrong file | Refused by guard 1; both untouched |
 | Path over 260 characters | **Deleted permanently**, reported as success | Refused by guard 2; file untouched |
-| "Don't move files to the Recycle Bin" setting on | Deleted permanently | Refused by guard 2; file untouched |
-| File bigger than the bin's size limit | **Deleted permanently**, reported as success, with no warning beforehand | Deleted, then put back by guard 3, times intact |
-| Folder bigger than the size limit | Deleted permanently | Refused by guard 2 (folders are flagged in advance; files are not) |
+| "Don't move files to the Recycle Bin" on | **Deleted permanently** | Refused by guard 2; file untouched |
+| File bigger than the bin's size limit | **Deleted permanently**, no prompt | Windows asks "This file is too big to recycle"; "No" keeps it, times intact |
+| Folder bigger than the size limit | **Deleted permanently**, no prompt | Windows asks "This folder is too big to recycle"; "No" keeps it |
+| Path with the `\\?\` prefix | Rejected by the shell (`E_INVALIDARG`) before any guard runs | Same |
+
+"No" ends the operation with `0x80270000` (cancelled by the user). In the
+probe the file prompt took several seconds to appear; the cause is not known.
+
+### What Microsoft documents, and what rests on tests alone
+
+- [PreDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-predeleteitem):
+  an error return means "the delete operation and all subsequent operations
+  pending … are canceled". Guards 1 and 2 rely on this.
+- [PostDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem):
+  `psiNewlyCreated` is the item "now in the Recycle Bin. If the item was fully
+  deleted, this value is NULL." This is how we know the exact item.
+- [SetOperationFlags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags):
+  `FOF_NOCONFIRMATION` and `FOF_WANTNUKEWARNING`, quoted above.
+- [TRANSFER_SOURCE_FLAGS](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/ne-shobjidl_core-_transfer_source_flags):
+  `TSF_DELETE_RECYCLE_IF_POSSIBLE` is only "Recycle on file delete, if
+  possible". That its absence in `PreDeleteItem` means a permanent delete, and
+  which cases the nuke warning covers, rest on these tests alone.
+- The `$I` file format (version 2) and the `$R`/`$I` naming are not documented.
 
 ## Requirements for M2
 
 1. **Guard 1, same item.** In `PreDeleteItem`, refuse unless the item's
    file-system path is exactly the one the app asked for.
-2. **Guard 2, no permanent delete.** In `PreDeleteItem`, refuse unless the
-   flags include `TSF_DELETE_RECYCLE_IF_POSSIBLE`.
-3. **Guard 3, a safety hard link.** Before trashing a file, make a hard link
-   to it beside it. If Windows then reports no Recycle Bin item and the file
-   is gone, move the link back to the original name and report a failure.
-   Otherwise remove the link. This is the only guard that catches the
-   size-limit case.
-4. **An exception to ADR 0004.** The shell rejects `\\?\` paths, so this is
-   the one operation that receives an ordinary path. Guard 1 makes that safe.
-5. If a delete is refused, the UI offers permanent deletion as a separate,
-   confirmed action, as Explorer does. It is never automatic.
-6. Undo needs no shell call; the `$I` check stops it from restoring a
-   different item.
-7. Each row of the second table becomes a regression test on `ops`, run in
-   Sandbox.
+2. **Guard 2, no silent permanent delete.** In `PreDeleteItem`, refuse unless
+   the flags include `TSF_DELETE_RECYCLE_IF_POSSIBLE`.
+3. **Ask before a permanent delete.** Set `FOF_WANTNUKEWARNING`, and give the
+   operation the app's main window with `SetOwnerWindow`. If the user answers
+   "Yes", `PostDeleteItem` reports no Recycle Bin item: record the item as
+   permanently deleted at the user's request, with no Undo. If "No", nothing
+   changed.
+4. **An exception to ADR 0004.** The shell rejects `\\?\` paths, so the path
+   handed to `IFileOperation` is the one ordinary path in `ops`; guard 1 makes
+   that safe. Every other file call, including restore, uses verbatim paths.
+5. If a guard refuses a delete, the UI offers permanent deletion as a
+   separate, confirmed action, as Explorer does. It is never automatic.
+6. **Undo** needs no shell call; the `$I` check stops it restoring a different
+   item. If the move back succeeds and removing `$I` fails, that is a
+   successful restore with a leftover to report, not a failure.
+7. The progress sink is a heap-allocated COM object with a real reference
+   count. The spike's sink lives on the stack with fake `AddRef`/`Release`,
+   which is safe only because the operation is released first.
+8. Each row of the second table becomes a regression test on `ops`, run in
+   Sandbox with the dialog answerer.
 
-## Risks
+## Alternative considered
 
-- The `$I` file format (version 2) and the `$R`/`$I` naming are not
-  documented by Microsoft. They are stable since Windows 10 and widely relied
-  on, but if a future Windows changes them, Undo of a deletion fails safely
-  (it refuses) rather than restoring the wrong thing.
-- Guard 3 depends on hard links, so it does not exist on FAT32 or exFAT.
-- Between Windows deleting an oversized file and guard 3 putting it back, the
-  name is briefly absent.
+A first version kept `FOF_NOCONFIRMATION` and added a third guard: a temporary
+hard link beside each file, moved back if Windows deleted the file
+permanently. It worked in the same tests and never shows a Windows dialog, but
+it relies on hard links (so trashing fails on FAT32 and exFAT drives), leaves a
+`.steward-keep-*` file in the user's folder if the app crashes mid-delete, and
+needs about 30 more lines. It was replaced by the documented flag. The cost of
+that choice is one Windows dialog, rather than our own, for items too big for
+the Recycle Bin, which is rare at the default bin size.
 
 ## Not covered
 
-Other drives, USB and network drives (which have no Recycle Bin), FAT32 and
-exFAT, a Recycle Bin item restored by Explorer while our journal still holds
-it, Undo across a restart or sign-out, bins of other users, and files open in
-another program.
+- Other drives, USB and network drives (which may have no Recycle Bin),
+  FAT32 and exFAT.
+- OneDrive and other cloud placeholder files, which are often on Desktop and
+  Documents.
+- Files that already have several hard links; files open in another program,
+  or a folder containing one.
+- What answering "Yes" does, and the prompt with an owner window (the tests
+  only answer "No").
+- An item restored by Explorer while our journal still holds it; Undo across
+  a restart or sign-out; other users' bins.
+- Whether Windows can return a differently capitalised path from the one we
+  passed. If so, guard 1 and Undo would refuse valid requests (fail safe).

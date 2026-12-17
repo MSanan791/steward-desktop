@@ -44,7 +44,8 @@ which names are reserved.
 ## Requirements for M2
 
 1. `ops` receives only verbatim paths, produced in one place in `platform`
-   (`\\?\C:\...`, `\\?\UNC\server\share\...`).
+   (`\\?\C:\...`, `\\?\UNC\server\share\...`). One exception, the path
+   handed to the shell to recycle an item: see ADR 0006.
 2. A name read from a directory listing is joined to its verbatim parent as is.
    It is never round-tripped through `std::path::absolute` or any other Win32
    normalisation, which would strip trailing dots and spaces.

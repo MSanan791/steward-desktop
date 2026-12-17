@@ -1,5 +1,6 @@
 # Builds the S4 tests and runs them inside a fresh Windows Sandbox, which is
 # stopped again afterwards. Needs the Windows Sandbox feature turned on.
+# answer-dialogs.ps1 runs beside the tests and answers Windows' prompts with No.
 $ErrorActionPreference = 'Stop'
 $wsb = "$env:LOCALAPPDATA\Microsoft\WindowsApps\wsb.exe"
 if (-not (Test-Path $wsb)) { throw 'wsb.exe not found. Turn on Windows Sandbox first.' }
@@ -7,12 +8,18 @@ if (((& $wsb list --raw | ConvertFrom-Json).WindowsSandboxEnvironments).Count -g
     throw 'A Sandbox is already running. Close it first.'
 }
 
+$savedPath, $savedFlags = $env:PATH, $env:RUSTFLAGS
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $env:RUSTFLAGS = '-C target-feature=+crt-static'   # Sandbox has no VC++ runtime
 Push-Location $PSScriptRoot
-$build = cmd /c 'cargo test --no-run --test recycle 2>&1'
-$code = $LASTEXITCODE
-Pop-Location
+try {
+    $build = cmd /c 'cargo test --no-run --test recycle 2>&1'
+    $code = $LASTEXITCODE
+}
+finally {
+    Pop-Location
+    $env:PATH, $env:RUSTFLAGS = $savedPath, $savedFlags
+}
 if ($code -ne 0) { $build; throw 'Build failed.' }
 $exe = [regex]::Match(($build -join "`n"), '\((target[^)]+\.exe)\)').Groups[1].Value
 
@@ -21,7 +28,8 @@ $out = "$PSScriptRoot\target\sandbox\out"
 New-Item -ItemType Directory -Force $in, $out | Out-Null
 Remove-Item "$out\*" -Force
 Copy-Item (Join-Path $PSScriptRoot $exe) "$in\test.exe" -Force
-[IO.File]::WriteAllText("$in\run.cmd", "@echo off`r`nC:\s4-in\test.exe --test-threads=1 > C:\s4-out\log.txt 2>&1`r`necho %ERRORLEVEL% > C:\s4-out\done.txt`r`n")
+Copy-Item "$PSScriptRoot\answer-dialogs.ps1" $in -Force
+[IO.File]::WriteAllText("$in\run.cmd", "@echo off`r`nstart `"`" powershell -NoProfile -ExecutionPolicy Bypass -File C:\s4-in\answer-dialogs.ps1`r`nC:\s4-in\test.exe --test-threads=1 > C:\s4-out\log.txt 2>&1`r`necho %ERRORLEVEL% > C:\s4-out\done.txt`r`n")
 
 $config = "<Configuration><Networking>Disable</Networking><ClipboardRedirection>Disable</ClipboardRedirection><MappedFolders>" +
     "<MappedFolder><HostFolder>$in</HostFolder><SandboxFolder>C:\s4-in</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>" +
@@ -39,6 +47,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
     Get-Content "$out\log.txt"
+    if (Test-Path "$out\dialogs.txt") { 'Dialogs Windows showed (each answered No):'; Get-Content "$out\dialogs.txt" }
     $result = (Get-Content "$out\done.txt").Trim()
 }
 finally {

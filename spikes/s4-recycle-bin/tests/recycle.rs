@@ -4,6 +4,7 @@
 
 use s4_recycle_bin::*;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -100,9 +101,10 @@ fn hidden_read_only_file_round_trips() {
     fs::write(&file, "data").unwrap();
     let path = file.to_str().unwrap();
     run("attrib", &["+h", "+r", path]);
+    let before = fs::metadata(&file).unwrap().file_attributes();
     let item = trash(&file).unwrap();
     restore(&item).unwrap();
-    assert!(fs::metadata(&file).unwrap().permissions().readonly());
+    assert_eq!(fs::metadata(&file).unwrap().file_attributes(), before);
     assert_eq!(read(&file), "data");
 }
 
@@ -199,9 +201,9 @@ fn trailing_dot_is_refused_and_nothing_is_touched() {
 }
 
 #[test]
-fn control_without_the_check_the_neighbour_is_deleted() {
+fn control_without_the_guards_the_neighbour_is_deleted() {
     let (plain, verbatim) = dot_pair("dot-control");
-    let _ = trash_without_check(&plain.join("a."));
+    let _ = trash_unguarded(&plain.join("a."), true);
     assert_eq!(names(&verbatim), ["a."]);
 }
 
@@ -226,10 +228,11 @@ fn long_path_is_refused_and_the_file_stays() {
     assert_eq!(read(&file), "data");
 }
 
+/// The nuke warning does not cover this case: Windows deletes without asking.
 #[test]
-fn control_without_the_check_a_long_path_is_deleted_permanently() {
+fn control_without_the_guards_a_long_path_is_deleted_permanently() {
     let file = long_file("long-control");
-    let error = message(trash_without_check(&file));
+    let error = message(trash_unguarded(&file, true));
     assert!(error.contains("returned no Recycle Bin item"), "{error}");
     assert!(!file.exists());
 }
@@ -271,36 +274,56 @@ fn disabled_recycle_bin_is_refused_and_the_file_stays() {
     assert_eq!(names(&dir), ["keep.txt"]);
 }
 
-const FIVE_MB: usize = 5 << 20;
-
+/// The nuke warning does not cover this case either.
 #[test]
-fn file_over_the_bin_size_limit_is_put_back() {
-    let dir = fresh("too-big");
-    let file = dir.join("video.bin");
-    fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
-    let modified = fs::metadata(&file).unwrap().modified().unwrap();
-    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
-    let error = message(trash(&file));
-    assert!(error.contains("it has been put back"), "{error}");
-    assert_eq!(fs::read(&file).unwrap(), vec![7u8; FIVE_MB]);
-    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
-    assert_eq!(names(&dir), ["video.bin"]);
-}
-
-#[test]
-fn control_without_the_check_a_file_over_the_limit_is_deleted_permanently() {
-    let file = fresh("too-big-control").join("video.bin");
-    fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
-    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
-    let error = message(trash_without_check(&file));
+fn control_without_the_guards_a_disabled_bin_deletes_permanently() {
+    let file = fresh("disabled-control").join("gone.txt");
+    fs::write(&file, "data").unwrap();
+    let _setting = BinSetting::new("NukeOnDelete", "1", "0");
+    let error = message(trash_unguarded(&file, true));
     assert!(error.contains("returned no Recycle Bin item"), "{error}");
     assert!(!file.exists());
 }
 
-/// Unlike a file, an oversized folder is flagged before deletion, so the
-/// pre-delete check is enough. The small folder shows it is the size.
+const FIVE_MB: usize = 5 << 20;
+
+/// Every dialog Windows showed so far. `run-in-sandbox.ps1` starts a helper
+/// that records each one here and answers it with "No".
+fn dialogs() -> String {
+    fs::read_to_string(r"C:\s4-out\dialogs.txt").unwrap_or_default()
+}
+
 #[test]
-fn folder_over_the_bin_size_limit_is_refused_and_a_small_one_is_not() {
+fn file_over_the_bin_size_limit_makes_windows_ask_and_no_keeps_it() {
+    let dir = fresh("too-big");
+    let file = dir.join("video.bin");
+    fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
+    let before = fs::metadata(&file).unwrap();
+    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let error = message(trash(&file));
+    assert!(error.contains("0x80270000"), "{error}"); // cancelled by the user
+    assert!(dialogs().contains("This file is too big to recycle"));
+    assert_eq!(fs::read(&file).unwrap(), vec![7u8; FIVE_MB]);
+    let after = fs::metadata(&file).unwrap();
+    assert_eq!(after.created().unwrap(), before.created().unwrap());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(names(&dir), ["video.bin"]);
+}
+
+/// The root cause: FOF_NO_UI answers Yes to the "too big" prompt.
+#[test]
+fn control_without_the_warning_a_file_over_the_limit_is_deleted_permanently() {
+    let file = fresh("too-big-control").join("video.bin");
+    fs::write(&file, vec![7u8; FIVE_MB]).unwrap();
+    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let error = message(trash_unguarded(&file, false));
+    assert!(error.contains("returned no Recycle Bin item"), "{error}");
+    assert!(!file.exists());
+}
+
+/// Windows asks before guard 2 is consulted. The small folder shows it is the size.
+#[test]
+fn folder_over_the_bin_size_limit_makes_windows_ask_and_a_small_one_does_not() {
     let root = fresh("too-big-folder");
     let (big, small) = (root.join("videos"), root.join("notes"));
     fs::create_dir(&big).unwrap();
@@ -309,8 +332,20 @@ fn folder_over_the_bin_size_limit_is_refused_and_a_small_one_is_not() {
     fs::write(small.join("note.txt"), "data").unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
     let error = message(trash(&big));
-    assert!(error.contains("would delete this permanently"), "{error}");
+    assert!(error.contains("0x80270000"), "{error}"); // cancelled by the user
+    assert!(dialogs().contains("This folder is too big to recycle"));
     assert_eq!(fs::read(big.join("video.bin")).unwrap().len(), FIVE_MB);
     let item = trash(&small).unwrap();
     assert_eq!(read(&item.recycled.join("note.txt")), "data");
+}
+
+#[test]
+fn control_without_the_guards_or_warning_a_folder_over_the_limit_is_deleted_permanently() {
+    let dir = fresh("too-big-folder-control").join("videos");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("video.bin"), vec![7u8; FIVE_MB]).unwrap();
+    let _setting = BinSetting::new("MaxCapacity", "1", "10000");
+    let error = message(trash_unguarded(&dir, false));
+    assert!(error.contains("returned no Recycle Bin item"), "{error}");
+    assert!(!dir.exists());
 }

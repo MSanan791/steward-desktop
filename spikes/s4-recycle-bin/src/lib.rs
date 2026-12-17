@@ -7,7 +7,6 @@ use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, ptr};
 
 type Hr = i32;
@@ -26,7 +25,10 @@ const IID_SHELL_ITEM: Guid = Guid(0x43826d1e, 0xe718, 0x42ee, [0xbc, 0x55, 0xa1,
 const IID_SINK: Guid = Guid(0x04b0f1a7, 0x9490, 0x44bc, [0x96, 0xe1, 0x42, 0x96, 0xa3, 0x12, 0x52, 0xe2]);
 const IID_UNKNOWN: Guid = Guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
+/// Includes FOF_NOCONFIRMATION, which answers Yes to every prompt.
 const FOF_NO_UI: u32 = 0x0614;
+/// Partly overrides that: asks before deleting an item too big to recycle.
+const FOF_WANTNUKEWARNING: u32 = 0x4000;
 const FOFX_EARLYFAILURE: u32 = 0x0010_0000;
 const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
@@ -80,7 +82,6 @@ struct Sink {
     /// The path the caller asked to delete. Anything else is vetoed.
     expected: PathBuf,
     guard: bool,
-    offered: Option<PathBuf>,
     veto: Option<String>,
     result: Option<Hr>,
     recycled: Option<PathBuf>,
@@ -136,14 +137,14 @@ unsafe extern "system" fn ok_progress(_: *mut Sink, _: u32, _: u32) -> Hr { S_OK
 /// about to delete something other than the path we were given.
 unsafe extern "system" fn pre_delete(this: *mut Sink, flags: u32, item: Obj) -> Hr {
     let sink = unsafe { &mut *this };
-    sink.offered = unsafe { file_system_path(item) };
+    let offered = unsafe { file_system_path(item) };
     if !sink.guard {
         return S_OK;
     }
     if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0 {
         sink.veto = Some("Windows would delete this permanently".into());
-    } else if sink.offered.as_deref().map(Path::as_os_str) != Some(sink.expected.as_os_str()) {
-        sink.veto = Some(format!("Windows resolved the path to {:?}", sink.offered));
+    } else if offered.as_deref().map(Path::as_os_str) != Some(sink.expected.as_os_str()) {
+        sink.veto = Some(format!("Windows resolved the path to {offered:?}"));
     }
     if sink.veto.is_some() { E_ABORT } else { S_OK }
 }
@@ -194,60 +195,21 @@ fn check(step: &str, hr: Hr) -> io::Result<()> {
 
 /// `path` is an absolute path without the `\\?\` prefix.
 pub fn trash(path: &Path) -> io::Result<Trashed> {
-    run(path, true)
+    perform(path, true, FOF_WANTNUKEWARNING)
 }
 
-/// The same call with the pre-delete check switched off. Exists only so the
-/// tests can show what the check prevents. Destructive; Sandbox only.
-pub fn trash_without_check(path: &Path) -> io::Result<Trashed> {
+/// The call with the guards off and, optionally, without the nuke warning.
+/// Exists only so control tests can show what the guards prevent. Sandbox only.
+pub fn trash_unguarded(path: &Path, nuke_warning: bool) -> io::Result<Trashed> {
     assert_eq!(std::env::var("USERNAME").as_deref(), Ok("WDAGUtilityAccount"), "Sandbox only");
-    run(path, false)
+    perform(path, false, if nuke_warning { FOF_WANTNUKEWARNING } else { 0 })
 }
-
-/// A second name (hard link) for a file, held while Windows works on it. If
-/// Windows deletes the file instead of recycling it, the data is still here.
-struct SafetyLink {
-    link: PathBuf,
-}
-
-impl SafetyLink {
-    /// `None` for folders and links: there is nothing to protect them with.
-    fn for_file(path: &Path) -> io::Result<Option<Self>> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Ok(None);
-        }
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let link = path.with_file_name(format!(".steward-keep-{}-{n}", std::process::id()));
-        fs::hard_link(path, &link)?;
-        Ok(Some(SafetyLink { link }))
-    }
-
-    fn put_back(&self, path: &Path) -> io::Result<()> {
-        let from = fs::canonicalize(&self.link)?;
-        let name = path.file_name().ok_or_else(|| io::Error::other("no file name"))?;
-        move_no_replace(&from, &from.with_file_name(name))
-    }
-}
-
-fn run(path: &Path, guard: bool) -> io::Result<Trashed> {
-    let safety = if guard { SafetyLink::for_file(path)? } else { None };
-    let result = perform(path, guard);
-    let Some(safety) = safety else { return result };
-    if result.is_err() && fs::symlink_metadata(path).is_err() {
-        safety.put_back(path)?;
-        return Err(io::Error::other("refused: Windows deleted the file instead of recycling it; it has been put back"));
-    }
-    fs::remove_file(&safety.link)?;
-    result
-}
-
-fn perform(path: &Path, guard: bool) -> io::Result<Trashed> {
+fn perform(path: &Path, guard: bool, extra_flags: u32) -> io::Result<Trashed> {
     // A fresh thread, so COM is initialised single-threaded as the shell requires.
     let path = path.to_path_buf();
     std::thread::spawn(move || unsafe {
         check("CoInitializeEx", CoInitializeEx(ptr::null_mut(), 0x2))?;
-        let result = trash_in_apartment(&path, guard);
+        let result = trash_in_apartment(&path, guard, extra_flags);
         CoUninitialize();
         result
     })
@@ -255,7 +217,7 @@ fn perform(path: &Path, guard: bool) -> io::Result<Trashed> {
     .unwrap()
 }
 
-unsafe fn trash_in_apartment(path: &Path, guard: bool) -> io::Result<Trashed> {
+unsafe fn trash_in_apartment(path: &Path, guard: bool, extra_flags: u32) -> io::Result<Trashed> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut item: Obj = ptr::null_mut();
     check("SHCreateItemFromParsingName", unsafe {
@@ -273,7 +235,6 @@ unsafe fn trash_in_apartment(path: &Path, guard: bool) -> io::Result<Trashed> {
         vtable: &VTABLE,
         expected: path.to_path_buf(),
         guard,
-        offered: None,
         veto: None,
         result: None,
         recycled: None,
@@ -282,7 +243,7 @@ unsafe fn trash_in_apartment(path: &Path, guard: bool) -> io::Result<Trashed> {
         let set_flags: unsafe extern "system" fn(Obj, u32) -> Hr = std::mem::transmute(method(operation, 5));
         let delete: unsafe extern "system" fn(Obj, Obj, *mut Sink) -> Hr = std::mem::transmute(method(operation, 18));
         let perform: unsafe extern "system" fn(Obj) -> Hr = std::mem::transmute(method(operation, 21));
-        let performed = check("SetOperationFlags", set_flags(operation, FOF_NO_UI | FOFX_EARLYFAILURE | FOFX_RECYCLEONDELETE))
+        let performed = check("SetOperationFlags", set_flags(operation, FOF_NO_UI | FOFX_EARLYFAILURE | FOFX_RECYCLEONDELETE | extra_flags))
             .and_then(|()| check("DeleteItem", delete(operation, item, &mut sink)))
             .and_then(|()| check("PerformOperations", perform(operation)));
         release(operation);
@@ -297,7 +258,7 @@ unsafe fn trash_in_apartment(path: &Path, guard: bool) -> io::Result<Trashed> {
     match (sink.result, sink.recycled) {
         (Some(hr), Some(recycled)) if hr >= 0 => Ok(Trashed { original: path.to_path_buf(), recycled }),
         (Some(hr), None) if hr >= 0 => Err(io::Error::other("deleted, but Windows returned no Recycle Bin item")),
-        (Some(hr), _) => check("delete", hr).map(|()| unreachable!()),
+        (Some(hr), _) => Err(io::Error::other(format!("delete: HRESULT {:#010x}", hr as u32))),
         (None, _) => Err(io::Error::other("Windows never reported a result for the item")),
     }
 }
@@ -317,7 +278,7 @@ pub fn recorded_original(info: &Path) -> io::Result<PathBuf> {
     }
     let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
     let data = bytes.get(28..28 + count * 2).ok_or_else(bad)?;
-    let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&u| u != 0).collect();
     Ok(PathBuf::from(OsString::from_wide(&units)))
 }
 
