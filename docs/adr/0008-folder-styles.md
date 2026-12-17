@@ -44,8 +44,8 @@ three kinds of key, chosen per folder through a handle on the folder itself:
 
 | Volume | Key | Tested |
 |---|---|---|
-| Local, where `FileIdInfo` answers (NTFS; ReFS by the docs) | `FILE_ID_INFO`: 64-bit volume serial plus 128-bit file ID | Kept through rename, move within the volume, and S4's Recycle Bin round trip |
-| Local, where `FileIdInfo` fails (FAT32, exFAT: `ERROR_INVALID_PARAMETER`, 87) | 32-bit serial from `GetVolumeInformationByHandleW`, plus the path without its drive (`GetFinalPathNameByHandleW`, `VOLUME_NAME_NONE`) | Both kept through a move; the path is the new one, as expected |
+| Local, file system named `NTFS` or `ReFS`, and `FileIdInfo` answers | `FILE_ID_INFO`: 64-bit volume serial plus 128-bit file ID | On NTFS: kept through rename, move within the volume, and S4's Recycle Bin round trip. ReFS by the docs only |
+| Any other local file system, such as FAT32 and exFAT (which refuse `FileIdInfo` with `ERROR_INVALID_PARAMETER`, 87) | 32-bit serial from `GetVolumeInformationByHandleW`, plus the path without its drive (`GetFinalPathNameByHandleW`, `VOLUME_NAME_NONE`) | Both kept through a move; the path is the new one, as expected |
 | Network share | The path with server and share (`VOLUME_NAME_NONE` gives `\server\share\...`) | On a loopback share. Why not the file ID: see below |
 
 Why not use the file ID on shares: a loopback share passed NTFS's ID
@@ -62,6 +62,12 @@ Accepted limits:
   into a backup.
 - On path-keyed volumes (FAT, shares), a rename or move made outside the app
   loses the style. A new folder created at the old path then takes it on.
+- A share reached under another name (`\\localhost`, `\\127.0.0.1`, a full
+  domain name) has another key, so its styles seem to vanish. Inference, not
+  tested.
+- A local file system other than NTFS and ReFS is keyed by path even if it
+  offers stable IDs. The allow-list is deliberate: a file system we have not
+  tested gets the key that cannot point at the wrong folder after a reboot.
 - A file ID reused by a new folder before the stale-row sweep (requirement 4)
   takes on the old style. Microsoft: "File IDs are not guaranteed to be unique
   over time", though on NTFS "a file keeps the same file ID until it is
@@ -141,6 +147,11 @@ The read-only attribute on the profile folders was read from this machine
   `VOLUME_NAME_NONE` returns "the path with no drive information".
 - [FILE_INFO_BY_HANDLE_CLASS](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ne-minwinbase-file_info_by_handle_class):
   `FileIdExtdDirectoryInfo` lists a folder's entries with their 128-bit IDs.
+- [OpenFileById](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openfilebyid):
+  needs "a handle to any file on a volume or share on which the file to be
+  opened is stored", so it cannot answer for an unplugged drive, and it
+  returns `ERROR_ACCESS_DENIED` for an item pending deletion (read by the
+  reviewer agent).
 - [File Attribute Constants](https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants):
   `FILE_ATTRIBUTE_READONLY` "is not honored on directories". **This does not
   match what we saw:** NTFS refused a stream write on a read-only folder.
@@ -160,13 +171,20 @@ The read-only attribute on the profile folders was read from this machine
    `FILE_FLAG_OPEN_REPARSE_POINT`, in `platform`. Never derive the volume from
    the path string: a mount point or junction would give the wrong volume.
    A junction keeps its own style.
-2. Choose the key as in the table under "Decision". Decide, and test, how
-   `platform` tells a remote volume from a local one.
-3. `ops` carries the style row on every rename or move it makes that changes
-   the key: any move between volumes (copy then delete, ADR 0004), between key
-   kinds, and any rename on a path-keyed volume.
-4. Store the last known path with each row. Remove a row when its ID no longer
-   opens (`OpenFileById`), in the background, at start-up or later.
+2. Choose the key as in the table under "Decision": the file-ID key only for
+   a local volume whose file system is named `NTFS` or `ReFS` and where
+   `FileIdInfo` answers; the path key for everything else. Decide, and test,
+   how `platform` tells a remote volume from a local one.
+3. `ops` carries the style rows on every rename or move it makes that changes
+   a key: the moved item's row and the row of every styled item beneath it.
+   On a path-keyed volume that means rewriting the path prefix; for a move
+   between volumes (copy then delete, ADR 0004) or between key kinds, it means
+   re-keying each item.
+4. Store the last known path with each row. Remove a row only when the volume
+   with that row's serial is mounted and `OpenFileById` reports the ID as not
+   found (M1 tests which error that is). Any other failure keeps the row: an
+   unplugged drive, access denied, an item pending deletion. Do this in the
+   background, never while a folder opens.
 5. Listing must not open every subfolder to find its key. Read IDs in bulk
    while listing (`FileIdExtdDirectoryInfo`), or look styles up in the
    background. Not measured.
