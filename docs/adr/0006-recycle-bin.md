@@ -83,7 +83,7 @@ What "Yes" does, tested:
 | Item too big for the bin | Answer "Yes" |
 |---|---|
 | File | Deleted permanently. `PostDeleteItem` reports no Recycle Bin item |
-| Folder | **Refused by guard 2** after the user said Yes. Windows deletes the folder's contents one item at a time, and `PreDeleteItem` is offered a file inside the folder, not the folder, without the recycle flag. Both files in the test folder are kept |
+| Folder | **Refused by guard 2** after the user said Yes. `PreDeleteItem` is offered a file inside the folder, not the folder, without the recycle flag (only the first call is observed; the veto cancels the rest). Both files in the test folder are kept |
 
 ### What Microsoft documents, and what rests on tests alone
 
@@ -114,7 +114,7 @@ What "Yes" does, tested:
    "Yes" on a folder: guard 2 refuses it, so the user would be asked again by
    requirement 5. M2 decides how to avoid asking twice without weakening
    guard 2, and tests it. Any such design must expect `PreDeleteItem` to name
-   each item inside the folder, which guard 1's exact-path check refuses.
+   items inside the folder, which guard 1's exact-path check refuses.
 4. **An exception to ADR 0004.** The shell rejects `\\?\` paths, so the path
    handed to `IFileOperation` is the one ordinary path in `ops`; guard 1 makes
    that safe. Every other file call, including restore, uses verbatim paths.
