@@ -1,0 +1,10 @@
+create vdisk file=C:\s7-vhd\fat32.vhdx maximum=256 type=expandable
+attach vdisk
+create partition primary
+format fs=fat32 quick label=S7FAT32
+assign letter=R
+create vdisk file=C:\s7-vhd\exfat.vhdx maximum=256 type=expandable
+attach vdisk
+create partition primary
+format fs=exfat quick label=S7EXFAT
+assign letter=S
