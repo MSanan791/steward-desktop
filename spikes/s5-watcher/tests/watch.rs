@@ -1,5 +1,6 @@
 //! M0 S5: what `notify` 9.0.0 reports on Windows (ReadDirectoryChangesW).
-//! Every test works in its own folder under Cargo's target directory.
+//! Every test works in its own folder under Cargo's target directory, and
+//! uses the configuration M1 ships (extended information on) unless it says otherwise.
 
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -12,6 +13,11 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 const BURST: usize = 10_000;
+
+/// What M1 ships: Windows reports each item's kind with the change.
+fn extended() -> Config {
+    Config::default().with_windows_extended_information(true)
+}
 
 fn fresh(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("s5").join(name);
@@ -31,7 +37,7 @@ struct Watch {
 
 impl Watch {
     fn new(dir: &Path) -> Self {
-        Self::held(dir, Config::default()).0
+        Self::held(dir, extended()).0
     }
 
     /// A watch whose handler stops at its first event until the returned
@@ -103,9 +109,8 @@ fn create_modify_and_delete_a_file() {
     fs::OpenOptions::new().append(true).open(&old).unwrap().write_all(b"2").unwrap();
     watch.until(|w| w.saw(EventKind::Modify(ModifyKind::Any), &old));
 
-    // Without extended information Windows does not say what was removed.
     fs::remove_file(&old).unwrap();
-    watch.until(|w| w.saw(EventKind::Remove(RemoveKind::Any), &old));
+    watch.until(|w| w.saw(EventKind::Remove(RemoveKind::File), &old));
 }
 
 #[test]
@@ -168,7 +173,7 @@ fn burst_of_10000_files_is_reported_in_full_or_flagged_for_rescan() {
 #[test]
 fn a_stalled_consumer_gets_a_rescan_event() {
     let dir = fresh("stalled");
-    let (mut watch, release) = Watch::held(&dir, Config::default());
+    let (mut watch, release) = Watch::held(&dir, extended());
     let expected = burst(&dir);
     drop(release);
     watch.until(Watch::rescan);
@@ -177,7 +182,7 @@ fn a_stalled_consumer_gets_a_rescan_event() {
 }
 
 /// notify documents this: a renamed watch root keeps reporting its old paths.
-/// The rename itself is not reported, and new items lose their kind.
+/// The rename itself is not reported.
 #[test]
 fn renamed_watch_root_is_not_reported_and_reports_the_old_path() {
     let parent = fresh("root-rename");
@@ -187,7 +192,7 @@ fn renamed_watch_root_is_not_reported_and_reports_the_old_path() {
     let moved = parent.join("moved");
     fs::rename(&root, &moved).unwrap();
     fs::write(moved.join("x.txt"), "data").unwrap();
-    watch.until(|w| w.saw(EventKind::Create(CreateKind::Any), &root.join("x.txt")));
+    watch.until(|w| w.saw(EventKind::Create(CreateKind::File), &root.join("x.txt")));
     assert!(!root.exists());
     let under_old_root = |p: &PathBuf| p.starts_with(&root) && p != &root;
     assert!(watch.seen.iter().all(|e| e.paths.iter().all(under_old_root)), "{:?}", watch.seen);
@@ -202,7 +207,7 @@ fn deleted_watch_root_is_reported() {
     let mut watch = Watch::new(&root);
     fs::remove_dir_all(&root).unwrap();
     watch.until(|w| w.saw(EventKind::Remove(RemoveKind::Folder), &root));
-    let contents = watch.position(EventKind::Remove(RemoveKind::Any), &root.join("x.txt"));
+    let contents = watch.position(EventKind::Remove(RemoveKind::File), &root.join("x.txt"));
     assert!(contents < watch.position(EventKind::Remove(RemoveKind::Folder), &root), "{:?}", watch.seen);
     assert!(contents.is_some());
     assert_eq!(watch.errors, Vec::<String>::new());
@@ -226,19 +231,20 @@ fn moves_between_folders_are_remove_and_create() {
     fs::rename(root.join("out.txt"), parent.join("out.txt")).unwrap();
     fs::rename(parent.join("in.txt"), root.join("in.txt")).unwrap();
     watch.until(|w| {
-        w.saw(EventKind::Remove(RemoveKind::Any), &s1.join("a.txt"))
+        w.saw(EventKind::Remove(RemoveKind::File), &s1.join("a.txt"))
             && w.saw(EventKind::Create(CreateKind::File), &s2.join("a.txt"))
-            && w.saw(EventKind::Remove(RemoveKind::Any), &root.join("out.txt"))
+            && w.saw(EventKind::Remove(RemoveKind::File), &root.join("out.txt"))
             && w.saw(EventKind::Create(CreateKind::File), &root.join("in.txt"))
     });
     assert_eq!(watch.renames(), 0, "{:?}", watch.seen);
 }
 
-/// The kind of a new item. Without extended information notify asks the disk
+/// The control for M1's configuration: the kind of a new item.
+/// Without extended information notify asks the disk
 /// when it delivers the event, so an item replaced in the meantime is misreported.
 fn kind_of_a_replaced_item(name: &str, extended: bool) -> EventKind {
     let dir = fresh(name);
-    let config = Config::default().with_windows_extended_information(extended);
+    let config = if extended { self::extended() } else { Config::default() };
     let (mut watch, release) = Watch::held(&dir, config);
     fs::write(dir.join("trigger.txt"), "t").unwrap(); // its event holds the handler
     let x = dir.join("x");
@@ -263,8 +269,7 @@ fn with_extended_information_kinds_are_exact() {
     let (file, folder) = (dir.join("f.txt"), dir.join("d"));
     fs::write(&file, "f").unwrap();
     fs::create_dir(&folder).unwrap();
-    let config = Config::default().with_windows_extended_information(true);
-    let (mut watch, release) = Watch::held(&dir, config);
+    let (mut watch, release) = Watch::held(&dir, extended());
     drop(release);
     fs::remove_file(&file).unwrap();
     fs::remove_dir(&folder).unwrap();

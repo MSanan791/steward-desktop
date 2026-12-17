@@ -22,7 +22,8 @@ on and a rescan whenever the view may have missed something.** The fallback
    as a rename pair.
 2. Changes can be lost in three ways, and only the first says so in an event:
    an overflow (a pathless event with the `Rescan` flag); a watch that ends on
-   a read error (one `Err`, then silence); and changes made before the watch
+   a read error (one `Err`, then silence) or on the watched folder's removal
+   (a `Remove` of that folder, then silence); and changes made before the watch
    starts (nothing at all).
 3. Renaming or moving the **watched folder itself** is not reported, and later
    changes inside it are reported under its old path.
@@ -38,24 +39,25 @@ Windows 11 (10.0.26300), local NTFS, Rust 1.99.0, `notify` 9.0.0 with default
 features off. 11 tests, all passing: `cargo test` in the spike directory, both
 in parallel and one at a time. Every test works in its own folder under Cargo's
 target directory and waits for an expected event, with a 10-second limit,
-rather than sleeping.
+rather than sleeping. Every row below was observed with extended information
+on, the configuration M1 ships, except the one row marked "Default".
 
 | Case | Observed |
 |---|---|
 | New file | `Create(File)` with its path |
 | Append to a file | `Modify(Any)` |
-| Delete a file | `Remove(Any)`: extended information is off by default, so Windows does not say what was removed |
+| Delete a file | `Remove(File)`. With the default configuration, `Remove(Any)`: Windows does not say what was removed |
 | Rename a file in its folder | `Modify(Name(From))` with the old path, then `Modify(Name(To))` with the new path, as consecutive events |
 | Rename a folder inside the watch | The same pair. `notify`'s documentation says Windows "may emit no event for a directory rename"; for a folder inside the watched tree, it did |
-| Move a file to another folder inside the watch | `Remove(Any)` at the old path and `Create(File)` at the new one; no rename events |
-| Move a file out of the watch, or into it | `Remove(Any)`, or `Create(File)`; no rename events |
+| Move a file to another folder inside the watch | `Remove(File)` at the old path and `Create(File)` at the new one; no rename events |
+| Move a file out of the watch, or into it | `Remove(File)`, or `Create(File)`; no rename events |
 | New subfolder, then a file inside it | `Create(Folder)`, then `Create(File)`: new subfolders are covered by the recursive watch |
-| A file `x` created, deleted and replaced by a folder `x` before the event is delivered | Default: the file's creation is reported as `Create(Folder)`, which is wrong. Extended information: `Create(File)`. 15 of 15 runs each |
-| Delete a file and a folder, extended information on | `Remove(File)` and `Remove(Folder)` |
-| 10,000 files written as fast as possible | All 10,000 reported, no rescan, in every run (13 so far, 4 of them by the reviewer; about 14 s each, most of it writing the files) |
+| A file `x` created, deleted and replaced by a folder `x` before the event is delivered | `Create(File)`. Default: the file's creation is reported as `Create(Folder)`, which is wrong. 15 of 15 runs each |
+| Delete a file and a folder | `Remove(File)` and `Remove(Folder)` |
+| 10,000 files written as fast as possible | All 10,000 reported, no rescan, in every run: 5 with extended information (3 by the reviewer) and 13 without (4 by the reviewer). About 14 s each, most of it writing the files |
 | 10,000 files while the event handler is held | One file reported, then an event with no path and `Flag::Rescan`. The overflow is detected |
-| Watched folder deleted | `Remove(Any)` for its contents, then `Remove(Folder)` for the folder itself; no error |
-| Watched folder renamed, then a file created inside it | No event names the folder or its new path. The file is reported as `Create(Any)` under the **old** folder path |
+| Watched folder deleted | `Remove(File)` for its contents, then `Remove(Folder)` for the folder itself; no error, and the watch ends |
+| Watched folder renamed, then a file created inside it | No event names the folder or its new path. The file is reported as `Create(File)` under the **old** folder path |
 
 ### What the sources say
 
@@ -85,13 +87,18 @@ rather than sleeping.
 ## Requirements for M1
 
 1. Create the watcher with `with_windows_extended_information(true)`, and
-   take the kind of an item from its event.
+   take the kind of an item from its event. Rename events carry no kind, so a
+   renamed item keeps the kind the view already has, and an unpaired `To`
+   (requirement 4) is read from disk.
 2. Start the watch **before** listing the folder, so no change falls between
    the two.
-3. Treat the view as possibly stale, and re-read the whole folder, when any
-   of these arrives: an event with `need_rescan()`; any `Err` from the
-   watcher; a failed `watch()`. After an `Err`, set the watch up again; if
-   that fails, show the folder as no longer live.
+3. Treat the view as possibly stale when any of these arrives: an event with
+   `need_rescan()`; any `Err` from the watcher; a failed `watch()`; a
+   `Remove` naming the watched folder itself (the watch has ended, with no
+   `Err`). Then set the watch up again **first** and re-read the whole folder
+   after, as in requirement 2. If the watch cannot be set up, show the
+   folder as no longer live. Calling `watch()` again on the same path is
+   safe: `notify` arms the new read before it drops the old one.
 4. Pair adjacent `From` and `To` events into a rename. An unpaired `From` is
    a removal; an unpaired `To` is a creation. Moves between folders need no
    pairing: they are already a remove and a create.
@@ -99,7 +106,8 @@ rather than sleeping.
    reports the open folder renamed or removed, drop the old watch and follow
    or close the view. Until then, events from the old watch carry stale
    paths. A drive root has no parent but cannot be renamed; losing the drive
-   ends the watch with an `Err` (requirement 3). A rename of a folder above
+   ends the watch with an `Err` or a `Remove` of the root, both covered by
+   requirement 3 (not reproduced). A rename of a folder above
    the parent is not detected; M1 accepts that and lists it as a known limit.
    The parent watch and the unpaired cases were not tested here; M1 tests
    them.
