@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn fresh_in(base: &Path, name: &str) -> PathBuf {
@@ -75,9 +76,10 @@ fn move_into_sibling(dir: &Path) -> PathBuf {
     moved
 }
 
+/// Assumes the target folder is on NTFS: on a Dev Drive (ReFS) this fails, by name.
 #[test]
 fn ntfs_reports_named_streams() {
-    let (name, flags) = volume(&fresh("volume")).unwrap();
+    let (name, flags, _) = volume(&fresh("volume")).unwrap();
     assert_eq!(name, "NTFS");
     assert_ne!(flags & FILE_NAMED_STREAMS, 0);
 }
@@ -100,6 +102,18 @@ fn the_style_and_file_id_follow_the_folder_through_rename_and_move() {
     let moved = move_into_sibling(&base.join("b"));
     assert_eq!(read(&style(&moved)), "blue");
     assert_eq!(file_id(&moved).unwrap(), id);
+}
+
+/// A junction is its own item: its ID and path are not its target's.
+#[test]
+fn a_junction_has_its_own_file_id() {
+    let base = fresh("junction");
+    let (target, link) = (base.join("target"), base.join("link"));
+    fs::create_dir(&target).unwrap();
+    let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+    assert!(made.status.success());
+    assert_ne!(file_id(&link).unwrap(), file_id(&target).unwrap());
+    assert!(volume_relative_path(&link).unwrap().ends_with(r"junction\link"));
 }
 
 /// Explorer sets this attribute on folders it customises, such as Documents.
@@ -166,23 +180,25 @@ fn the_style_and_file_id_survive_the_recycle_bin_and_restore() {
     assert_eq!(file_id(&dir).unwrap(), id, "the file ID survives too");
 }
 
-/// On a volume without named streams: the write fails, leaves nothing behind,
-/// and the folder's file ID changes when it moves to another folder.
-/// The volume's flags say so before any write is tried.
+/// On a volume without named streams: the flags say so before any write is
+/// tried, and the write fails and leaves nothing behind. There is no 128-bit
+/// file ID either, so the key proposed for FAT, the 32-bit serial and the path
+/// relative to the volume, is what follows a move.
 fn no_streams(var: &str, file_system: &str) {
     let base = fresh_in(&sandbox(var), "no_streams");
     let dir = base.join("styled");
     fs::create_dir(&dir).unwrap();
-    let (name, flags) = volume(&dir).unwrap();
+    let (name, flags, serial) = volume(&dir).unwrap();
     assert_eq!(name, file_system);
     assert_eq!(flags & FILE_NAMED_STREAMS, 0);
     let error = fs::write(style(&dir), "blue").unwrap_err();
     assert_eq!(error.raw_os_error(), Some(123), "ERROR_INVALID_NAME");
     assert_eq!(names(&base), ["styled"]);
     assert!(names(&dir).is_empty());
-    let id = file_id(&dir).unwrap();
+    assert_eq!(file_id(&dir).unwrap_err().raw_os_error(), Some(87), "ERROR_INVALID_PARAMETER");
     let moved = move_into_sibling(&dir);
-    assert_ne!(file_id(&moved).unwrap(), id, "FAT derives the ID from where the entry is");
+    assert_eq!(volume(&moved).unwrap().2, serial);
+    assert_eq!(volume_relative_path(&moved).unwrap(), Path::new(r"\s7\no_streams\other\styled"));
 }
 
 #[test]
@@ -202,7 +218,7 @@ fn exfat_has_no_streams() {
 fn a_share_backed_by_ntfs_carries_the_style() {
     let dir = fresh_in(&sandbox("S7_SHARE"), "share").join("styled");
     fs::create_dir(&dir).unwrap();
-    let (name, flags) = volume(&dir).unwrap();
+    let (name, flags, _) = volume(&dir).unwrap();
     assert_eq!(name, "NTFS");
     assert_ne!(flags & FILE_NAMED_STREAMS, 0);
     round_trip(&dir);
@@ -211,4 +227,6 @@ fn a_share_backed_by_ntfs_carries_the_style() {
     let moved = move_into_sibling(&dir);
     assert_eq!(read(&style(&moved)), "blue");
     assert_eq!(file_id(&moved).unwrap(), id, "a loopback share passes NTFS's ID through");
+    let unc = volume_relative_path(&moved).unwrap();
+    assert_eq!(unc, Path::new(r"\localhost\s7\s7\share\other\styled"), "VOLUME_NAME_NONE keeps server and share");
 }
