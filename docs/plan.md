@@ -94,6 +94,25 @@ Decided:
    the last 90 days. M0 still proves its Windows behaviour (see
    [m0-design.md](m0-design.md)).
 
-## 7. Not done
+## 7. How the three apps relate
+
+There are three apps and two codebases. The UI comes from Steward for Ubuntu
+in all three; only the engine underneath differs.
+
+| App | Codebase | Engine | UI |
+|---|---|---|---|
+| Ubuntu | `m-umair-khan-dev/steward` | `steward-core` (GLib/GIO) | the original QML |
+| Windows | this repo | this repo's engine + the Windows `platform` | copied from Steward for Ubuntu |
+| macOS (later) | this repo | the same engine + a macOS `platform` | the same copy as Windows |
+
+macOS is not a third project: it shares this repo's QML, logic and `ops` with
+Windows and adds only a second `platform` implementation (moves without
+overwrite, Trash, known places, window chrome). It starts after M8.
+
+The QML and logic are copies, so they drift from the Ubuntu app: a fix made on
+one side reaches the other only when someone copies it again. Each copy records
+its source commit so the two can be compared.
+
+## 8. Not done
 
 Nothing built or run. Every stack claim is an inference until M0 passes.
