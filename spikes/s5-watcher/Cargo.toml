@@ -1,0 +1,13 @@
+[package]
+name = "s5-watcher"
+description = "Throwaway proof (M0 S5): does notify report file changes on Windows."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: not part of the product workspace.
+[workspace]
+
+[dependencies]
+notify = { version = "=9.0.0", default-features = false }
