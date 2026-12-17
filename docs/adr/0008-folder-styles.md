@@ -1,6 +1,6 @@
 # ADR 0008: Where a folder's style lives on Windows
 
-- **Status:** proposed; the choice in "Decision" needs the owner
+- **Status:** accepted; the owner chose the database-only design on 2026-12-17
 - **Date:** 2026-12-17
 - **Task:** M0 S7 ([m0-design.md](../m0-design.md)); spike in `spikes/s7-folder-streams/`
 
@@ -36,7 +36,7 @@ folders people are most likely to style:
 Since the fallback is needed for the most common folders anyway, the stream
 would be an extra path, not the main one.
 
-## Decision (proposed, needs the owner)
+## Decision (accepted by the owner)
 
 **Keep folder styles in the app database only. Write nothing to the user's
 folders.** The planned fallback becomes the only store. Each row holds one of
@@ -86,7 +86,7 @@ tested. The costs:
 - a style's location would depend on the folder's attributes, which Explorer
   can change at any time.
 
-If the owner prefers this, M1 must write with the time kept (requirement 6),
+Not chosen. Had it been, M1 would have had to write with the time kept (requirement 6),
 never clear the read-only bit, and copy the stream itself when `ops` copies a
 folder. `create_dir` makes a folder without it.
 
@@ -188,7 +188,8 @@ The read-only attribute on the profile folders was read from this machine
 5. Listing must not open every subfolder to find its key. Read IDs in bulk
    while listing (`FileIdExtdDirectoryInfo`), or look styles up in the
    background. Not measured.
-6. Only if streams are chosen: open the stream, call `SetFileTime` with all
+6. Not needed now that streams were not chosen; kept for any later change.
+   To write a stream: open it, call `SetFileTime` with all
    bits set for the last-write time, then truncate and write. Never clear a
    folder's read-only bit, and treat `ERROR_ACCESS_DENIED` and
    `ERROR_INVALID_NAME` as "use the database".
