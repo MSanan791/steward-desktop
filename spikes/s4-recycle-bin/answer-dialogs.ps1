@@ -27,7 +27,8 @@ while (-not (Test-Path 'C:\s4-out\done.txt')) {
             do { $names = Get-Names $window }
             until (($names -contains 'Yes' -and $names -contains 'No') -or $timer.Elapsed.TotalSeconds -ge 10)
             $key = if (Test-Path 'C:\s4-out\answer.txt') { (Get-Content 'C:\s4-out\answer.txt').Trim() } else { 'n' }
-            Add-Content $log "$($window.Current.Name): $($names -join ' | ') => answered $key"
+            # UTF-8, as the tests read it; dialog dates carry invisible direction marks.
+            Add-Content $log -Encoding UTF8 "$($window.Current.Name): $($names -join ' | ') => answered $key"
             # The shell draws Yes and No as panes, not buttons, so use the keyboard.
             $window.SetFocus()
             [System.Windows.Forms.SendKeys]::SendWait($key)

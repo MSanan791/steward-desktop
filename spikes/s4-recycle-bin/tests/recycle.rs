@@ -383,12 +383,18 @@ fn folder_over_the_bin_size_limit_and_yes_is_then_refused_by_guard_2() {
     let dir = fresh("too-big-folder-yes").join("videos");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("video.bin"), vec![7u8; FIVE_MB]).unwrap();
+    fs::write(dir.join("note.txt"), "data").unwrap();
     let _setting = BinSetting::new("MaxCapacity", "1", "10000");
     let prompts = Prompts::answer("y");
     let error = message(trash(&dir));
     assert!(prompts.shown().contains("This folder is too big to recycle"));
-    assert!(error.contains("would delete this permanently"), "{error}");
+    // Windows offers a file inside the folder, not the folder itself.
+    let offered_a_file = ["note.txt", "video.bin"]
+        .iter()
+        .any(|name| error.contains(&format!("permanently: {:?}", Some(dir.join(name)))));
+    assert!(offered_a_file, "{error}");
     assert_eq!(fs::read(dir.join("video.bin")).unwrap().len(), FIVE_MB);
+    assert_eq!(read(&dir.join("note.txt")), "data");
 }
 
 #[test]

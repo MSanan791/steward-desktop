@@ -142,7 +142,7 @@ unsafe extern "system" fn pre_delete(this: *mut Sink, flags: u32, item: Obj) -> 
         return S_OK;
     }
     if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0 {
-        sink.veto = Some("Windows would delete this permanently".into());
+        sink.veto = Some(format!("Windows would delete this permanently: {offered:?}"));
     } else if offered.as_deref().map(Path::as_os_str) != Some(sink.expected.as_os_str()) {
         sink.veto = Some(format!("Windows resolved the path to {offered:?}"));
     }

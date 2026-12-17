@@ -47,7 +47,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
     Get-Content "$out\log.txt"
-    if (Test-Path "$out\dialogs.txt") { 'Dialogs Windows showed:'; Get-Content "$out\dialogs.txt" }
+    if (Test-Path "$out\dialogs.txt") { 'Dialogs Windows showed:'; Get-Content -Encoding UTF8 "$out\dialogs.txt" }
     $result = (Get-Content "$out\done.txt").Trim()
 }
 finally {
