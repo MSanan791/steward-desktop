@@ -67,7 +67,7 @@ Accepted limits:
   tested.
 - A local file system other than NTFS and ReFS is keyed by path even if it
   offers stable IDs. The allow-list is deliberate: a file system we have not
-  tested gets the key that cannot point at the wrong folder after a reboot.
+  tested gets the key that stays the same across a reboot or remount.
 - A file ID reused by a new folder before the stale-row sweep (requirement 4)
   takes on the old style. Microsoft: "File IDs are not guaranteed to be unique
   over time", though on NTFS "a file keeps the same file ID until it is
