@@ -1,0 +1,58 @@
+# M0 S10: build the S1 spike on GitHub's Windows runner, with Qt and Cargo
+# cached, and time it. See ADR 0009. Actions are pinned to full commits.
+name: S1 on Windows
+
+on:
+  pull_request:
+    paths:
+      - spikes/s1-qt-window/**
+      - .github/workflows/s1-windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: spikes/s1-qt-window
+    env:
+      QMAKE: C:\Qt\6.12.1\msvc2022_64\bin\qmake.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Qt
+        id: qt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\Qt\6.12.1\msvc2022_64
+          key: qt-6.12.1-win64_msvc2022_64-aqtinstall-3.3.0
+
+      - name: Install Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          python ci/install-qt.py
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Restore Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            spikes/s1-qt-window/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('spikes/s1-qt-window/Cargo.lock', 'spikes/s1-qt-window/rust-toolchain.toml') }}
+
+      - name: Build
+        run: cargo build --release --locked
